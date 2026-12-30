@@ -1,5 +1,5 @@
 // Полевой журнал экспедиции: задания фракций, находки, хроника, отношения с фракциями.
-import { MOD, island, getState, saveState, esc, coord, isIsle, openDiaryPage, pulseHex, hexCenter } from "./isle.js";
+import { MOD, island, getState, saveState, esc, coord, isIsle, expeditionScene, openDiaryPage, pulseHex, hexCenter } from "./isle.js";
 import { sfx } from "./sfx.js";
 
 export const STATUS = {
@@ -87,11 +87,11 @@ export function bookHTML(I, st, view, isGM) {
       const o = opened.get(sel.key);
       right = `<div class="xb-detail">
         <h2>${esc(nm(sel))}</h2>
-        <div class="xb-meta">${coord(I, sel.at[0], sel.at[1])}${o ? "" : " · <b>игроки не видят</b>"}</div>
+        <div class="xb-meta">${coord(I, sel.at[0], sel.at[1])}${o ? "" : " · <b>запись закрыта</b>"}</div>
         <div class="xb-rule"></div>
         ${sel.img ? `<figure class="xb-photo${o ? "" : " xb-ghost"}"><img src="modules/${MOD}/assets/${sel.img}" data-zoom="${esc(nm(sel))}" draggable="false"></figure>` : ""}
         ${o ? `<div class="xb-text" data-pagetext="${o.pageId}"></div>` : (sel.text ? `<div class="xb-text"><p>${esc(sel.text)}</p></div>` : "")}
-        ${isGM ? `<div class="xb-gm">${o
+        ${isGM ? `<div class="xb-gm"><button data-map-place="${esc(sel.key)}">⌖ Метка на карте</button>${o
           ? `<button data-fshow="${sel.key}">📖 Показать всем</button><button data-fhide="${sel.key}">🔒 Скрыть от игроков</button>`
           : `<button data-fopen="${sel.key}">👁 Открыть игрокам</button>`}</div>` : ""}
       </div>`;
@@ -150,7 +150,7 @@ export class QuestBook extends ApplicationV2 {
 
   async _renderHTML() {
     const I = await island();
-    const st = getState();
+    const st = getState(expeditionScene());
     const el = document.createElement("div");
     el.innerHTML = bookHTML(I, st, this.view, game.user.isGM);
     return el;
@@ -169,8 +169,9 @@ export class QuestBook extends ApplicationV2 {
     content.querySelector("[data-clearlog]")?.addEventListener("click", async () => {
       const ok = await foundry.applications.api.DialogV2.confirm({ window: { title: "Очистить хронику" }, content: "<p>Стереть все записи хроники экспедиции? Это не отменить.</p>" });
       if (!ok) return;
-      sfx("crumple"); const st = getState(); st.log = []; await saveState(st); this.render();
+      sfx("crumple"); const st = getState(expeditionScene()); st.log = []; await saveState(st, expeditionScene()); this.render();
     });
+    content.querySelectorAll("[data-map-place]").forEach(b => b.onclick = async () => (await import("./places.js")).openPlaces(b.dataset.mapPlace));
     content.querySelectorAll("[data-fopen]").forEach((b) => b.onclick = async () => {
       const m = await import("./isle.js"); const I = await island();
       await m.revealItem(I.reveal.find((x) => x.key === b.dataset.fopen)); this.render();
@@ -188,7 +189,7 @@ export class QuestBook extends ApplicationV2 {
     // текст находки — из страницы дневника
     const pt = content.querySelector("[data-pagetext]");
     if (pt) {
-      const diary = game.journal.get(getState().diaryId);
+      const diary = game.journal.get(getState(expeditionScene()).diaryId);
       const page = diary?.pages.get(pt.dataset.pagetext);
       pt.innerHTML = (page?.text?.content ?? "").replace(/<p><img[^>]*><\/p>/g, "");
     }
@@ -274,7 +275,7 @@ function placeWindow(el) {
 }
 
 export function openBook(tab, sel = null) {
-  if (!isIsle()) return ui.notifications.warn("Журнал работает на сцене острова.");
+  if (!expeditionScene()) return ui.notifications.warn("Сцена острова недоступна.");
   book ??= new QuestBook();
   if (tab) book.view = { tab, sel };
   if (book.rendered) { book._turn = true; book.render(); toFront(book.element); return; }
@@ -285,7 +286,8 @@ window.addEventListener("resize", () => { if (book?.rendered) placeWindow(book.e
 export function toggleBook() { if (book?.rendered) book.close(); else openBook(); }
 export function refreshBook() { if (book?.rendered) book.render(); }
 
-function panTo(r, c) {
+async function panTo(r, c) {
+  if (!isIsle()) return ui.notifications.info(`Остров · ${coord(await island(), r, c)}. Открой карту острова, чтобы перейти к гексу.`);
   const p = hexCenter(r, c);
   canvas.animatePan({ x: p.x, y: p.y, scale: Math.max(canvas.stage.scale.x, 0.7), duration: 900 });
   pulseHex(r, c, "#ffd27a", false);
@@ -296,31 +298,31 @@ async function setQuest(id, status) {
   const I = await island();
   const q = I.QUESTS.find((x) => x.id === id);
   const f = I.FQ[q.f];
-  const st = getState();
+  const st = getState(expeditionScene());
   st.quests ??= {};
   if (!status) st.quests[id] = null; // setFlag сливает объекты: delete не стирает ключ
   else st.quests[id] = status;
   if (status === "active") logEntry(st, `${f.giver} поручает: «${q.n}».`, "quest");
   if (status === "done") logEntry(st, `Задание «${q.n}» выполнено.`, "done");
   if (status === "failed") logEntry(st, `Задание «${q.n}» провалено.`, "fail");
-  await saveState(st);
+  await saveState(st, expeditionScene());
   if (status) {
     const head = { active: "Новое задание", done: "Задание выполнено", failed: "Задание провалено" }[status];
     toast({ title: `${head}: ${q.n}`, sub: `${f.n} · ${f.giver}`, color: f.color, icon: status === "done" ? "✔" : status === "failed" ? "✖" : "📜", tab: "quests", sel: q.id }, true);
-    if (status === "active") pulseHex(q.at[0], q.at[1], f.color, true);
+    if (isIsle() && status === "active") pulseHex(q.at[0], q.at[1], f.color, true);
   }
 }
 
 async function changeRep(fk, d) {
   if (!game.user.isGM) return;
   const I = await island();
-  const st = getState();
+  const st = getState(expeditionScene());
   st.rep ??= {};
   const v = Math.max(-3, Math.min(3, (st.rep[fk] ?? 0) + d));
   if (v === (st.rep[fk] ?? 0)) return;
   st.rep[fk] = v;
   const f = I.FQ[fk];
   logEntry(st, `${f.n}: ${d > 0 ? "отношение улучшилось" : "отношение ухудшилось"} — ${REP[v + 3].toLowerCase()}.`, d > 0 ? "up" : "down");
-  await saveState(st);
+  await saveState(st, expeditionScene());
   toast({ title: `${f.n}: ${REP[v + 3]}`, sub: d > 0 ? "К вам относятся лучше" : "К вам относятся хуже", color: f.color, icon: d > 0 ? "▲" : "▼", tab: "factions" }, true);
 }

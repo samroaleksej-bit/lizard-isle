@@ -10,6 +10,8 @@ import { Board, registerBoard, applyOp } from "./board.js";
 import { registerSfx } from "./sfx.js";
 import { startFX, stopFX, refreshPools, hoverAt, pingHex, weatherFor } from "./fx.js";
 
+import { openPlaces, addPlace, refreshPlaces, clearPlaces, registerPlaces, removePlace } from "./places.js";
+
 export const MOD = "lizard-isle";
 export const ROOT = `modules/${MOD}`;
 const DIARY_NAME = "Дневник экспедиции";
@@ -28,6 +30,10 @@ async function content() {
   return CONTENT;
 }
 export const isIsle = (scene = canvas?.scene) => !!scene?.getFlag(MOD, "isle");
+// Travel stays scene-local. Journal actions always use the expedition's island.
+export function expeditionScene() {
+  return isIsle() ? canvas.scene : game.scenes?.find(s => isIsle(s)) ?? null;
+}
 export const activeGM = () => game.users.activeGM?.isSelf ?? game.user.isGM;
 export const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[m]));
 
@@ -50,13 +56,13 @@ export function pulseHex(r, c, color = "#ffd27a", broadcast = true) {
    Карта нарисована под гексы с острой вершиной: ширина гекса W = 140 px картинки, нечётные ряды сдвинуты на W/2.
    Сетку Foundry не используем (сцена без сетки) — так карта и логика всегда совпадают. */
 const GW = 140, GR = GW / Math.sqrt(3), IMG_W = 3990, IMG_H = 2587;
-function frame() {
-  const d = canvas.dimensions;
+function frame(scene = canvas.scene) {
+  const d = scene === canvas.scene ? canvas.dimensions : scene.dimensions;
   const R = d?.sceneRect ?? { x: d?.sceneX ?? 0, y: d?.sceneY ?? 0, width: d?.sceneWidth ?? IMG_W, height: d?.sceneHeight ?? IMG_H };
   return { x: R.x, y: R.y, k: R.width / IMG_W, ky: R.height / IMG_H };
 }
-export function hexCenter(r, c) {
-  const f = frame();
+export function hexCenter(r, c, scene = canvas.scene) {
+  const f = frame(scene);
   return { x: f.x + (c * GW + GW / 2 + (r % 2 ? GW / 2 : 0)) * f.k, y: f.y + (GR + r * 1.5 * GR) * f.ky };
 }
 export function hexRadius() { return GR * frame().k; }
@@ -64,8 +70,8 @@ export function hexVerts(r, c) {
   const p = hexCenter(r, c), f = frame();
   return [...Array(6)].map((_, i) => ({ x: p.x + GR * f.k * Math.cos((60 * i - 30) * Math.PI / 180), y: p.y + GR * f.ky * Math.sin((60 * i - 30) * Math.PI / 180) }));
 }
-export function hexAt(point) {
-  const f = frame();
+export function hexAt(point, scene = canvas.scene) {
+  const f = frame(scene);
   const x = (point.x - f.x) / f.k, y = (point.y - f.y) / f.ky;
   const r0 = Math.round((y - GR) / (1.5 * GR));
   let best = { r: r0, c: 0 }, bd = Infinity;
@@ -79,12 +85,12 @@ export function hexAt(point) {
   }
   return best;
 }
-function hexLine(fr, fc, tr, tc) {
-  const a = hexCenter(fr, fc), b = hexCenter(tr, tc);
-  const n = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / (hexRadius() * 0.5)));
+function hexLine(fr, fc, tr, tc, scene) {
+  const a = hexCenter(fr, fc, scene), b = hexCenter(tr, tc, scene);
+  const n = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / (GR * frame(scene).k * 0.5)));
   const out = [];
   for (let i = 0; i <= n; i++) {
-    const h = hexAt({ x: a.x + (b.x - a.x) * i / n, y: a.y + (b.y - a.y) * i / n });
+    const h = hexAt({ x: a.x + (b.x - a.x) * i / n, y: a.y + (b.y - a.y) * i / n }, scene);
     if (!out.length || out.at(-1)[0] !== h.r || out.at(-1)[1] !== h.c) out.push([h.r, h.c]);
   }
   return out;
@@ -207,6 +213,7 @@ async function showCard(clientX, clientY, r, c) {
         <button data-act="explore">${st.explored.includes(k) ? "Скрыть гекс от игроков" : "Отметить исследованным"}</button></div>`;
     }
   }
+  if (game.user.isGM) body += `<button data-act="place">Добавить место для игроков</button>`;
   body += `<p class="isle-hint">Shift + двойной клик — поставить отметку</p>`;
   cardEl = document.createElement("div");
   cardEl.className = "isle-card";
@@ -215,6 +222,7 @@ async function showCard(clientX, clientY, r, c) {
   const w = 320;
   cardEl.style.left = `${Math.min(clientX + 14, window.innerWidth - w - 10)}px`;
   cardEl.style.top = `${Math.min(clientY + 14, window.innerHeight - cardEl.offsetHeight - 10)}px`;
+  cardEl.querySelector("[data-act=place]")?.addEventListener("click", () => { closeCard(); addPlace(r,c); });
   cardEl.querySelector(".isle-x").onclick = closeCard;
   cardEl.querySelectorAll("[data-page]").forEach((a) => a.onclick = () => openDiaryPage(a.dataset.page));
   cardEl.querySelectorAll("[data-del]").forEach((a) => a.onclick = () => { removeMark(a.dataset.del); closeCard(); });
@@ -232,9 +240,10 @@ function sameHex(drawing, r, c) {
 }
 
 export function openDiaryPage(pageId) {
-  const diary = game.journal.get(getState().diaryId);
-  if (!diary) return;
+  const diary = game.journal.get(getState(expeditionScene()).diaryId);
+  if (!diary) return ui.notifications.warn("Дневник экспедиции недоступен.");
   diary.sheet.render(true);
+  if (!pageId) return;
   setTimeout(() => { try { diary.sheet.goToPage?.(pageId); } catch (e) {} }, 350);
 }
 
@@ -276,15 +285,66 @@ function removeMark(id) {
 }
 
 /* ---------------- путешествие ---------------- */
+// Keep snapshots of rapid moves in order, even if an encounter roll is still pending.
+let travelQueue = Promise.resolve();
+function queueMovement(doc, changes) {
+  if (!game.user.isGM || !activeGM() || !isIsle(doc.parent)) return;
+  if (!("x" in changes || "y" in changes) || doc.parent.getFlag(MOD,"state")?.party !== doc.id) return;
+  const point = { x: changes.x ?? doc.x, y: changes.y ?? doc.y };
+  travelQueue = travelQueue.then(() => onTokenMoved(doc, point)).catch(error => {
+    console.error(MOD, "Party movement", error);
+    ui.notifications.error("Не удалось обработать переход партии. Проверь журнал.");
+  });
+  return travelQueue;
+}
+async function discoverAt(scene, I, r, c) {
+  const st = getState(scene);
+  const items = I.reveal.filter(it => it.group !== "Квесты" && it.at[0] === r && it.at[1] === c &&
+    !st.revealed.some(x => x.key === it.key));
+  if (!items.length) return;
+  const diary = game.journal.get(st.diaryId);
+  if (!diary) return ui.notifications.warn("Дневник экспедиции недоступен. Проверь импорт острова.");
+  const pos = coord(I,r,c);
+  const names = new Map((scene.getFlag(MOD,"mapPins") ?? []).map(p => [p.key,p.name]));
+  // Reuse pages if the previous scene write failed after creating the pages.
+  const pages = new Map();
+  for (const page of diary.pages) {
+    const key = page.getFlag(MOD, "discovery");
+    if (key) pages.set(key,page);
+  }
+  const data = items.filter(it => !pages.has(it.key)).map(it => {
+    const name = names.get(it.key) || it.name;
+    const body = it.text?.trim() || `Экспедиция добралась до места «${name}».`;
+    return { type:"text", name, title:{show:true, level:1}, flags:{[MOD]:{discovery:it.key}},
+      text:{format:1, content:`<p><em>${esc(pos)} · День ${st.day}</em></p><p>${esc(body).replace(/\n/g,"<br>")}</p>`} };
+  });
+  if (data.length) {
+    const added = await diary.createEmbeddedDocuments("JournalEntryPage",data);
+    for (const page of added) pages.set(page.getFlag(MOD,"discovery"),page);
+  }
+  const next = getState(scene), found = [];
+  for (const it of items) {
+    if (next.revealed.some(x => x.key === it.key)) continue;
+    const page = pages.get(it.key);
+    if (!page) throw Error("Missing discovery page");
+    next.revealed.push({key:it.key, name:page.name, at:[r,c], pageId:page.id, noteId:null});
+    logEntry(next, `Найдено: ${page.name} (${pos}).`, "find");
+    found.push({key:it.key, name:page.name});
+  }
+  if (!found.length) return;
+  await saveState(next,scene);
+  toast({ title:found.length === 1 ? `Находка: ${found[0].name}` : `Новых находок: ${found.length}`,
+    sub:pos+" · Открыть в журнале", icon:"✦", tab:"finds", sel:found[0].key }, true);
+}
 async function onTokenMoved(doc, changes) {
   if (!activeGM() || !isIsle(doc.parent)) return;
   if (!("x" in changes || "y" in changes)) return;
   const st = getState(doc.parent);
   if (st.party !== doc.id) return;
   const I = await island();
-  const gs = canvas.dimensions?.size ?? canvas.grid.size;
+  const gs = doc.parent.grid?.size ?? doc.parent.dimensions?.size ?? canvas.grid.size;
   const center = { x: (changes.x ?? doc.x) + (doc.width * gs) / 2, y: (changes.y ?? doc.y) + (doc.height * gs) / 2 };
-  const to = hexAt(center);
+  const to = hexAt(center, doc.parent);
   if (!inMap(I, to.r, to.c)) return;
   const toKey = hkey(to.r, to.c);
   if (st.lastHex === toKey) return;
@@ -293,7 +353,7 @@ async function onTokenMoved(doc, changes) {
   let path = [[to.r, to.c]];
   if (st.lastHex) {
     const [fr, fc] = st.lastHex.split(",").map(Number);
-    path = hexLine(fr, fc, to.r, to.c).slice(1);
+    path = hexLine(fr, fc, to.r, to.c, doc.parent).slice(1);
   }
 
   const lines = [], combats = [], publics = [], roamHits = [], roamSigns = [];
@@ -342,6 +402,14 @@ async function onTokenMoved(doc, changes) {
   st.explored = [...explored];
   st.lastHex = toKey;
   await saveState(st, doc.parent);
+  // Only the destination triggers discovery, never neighbors or interpolated travel.
+  if (game.settings.get(MOD, "autoFinds")) {
+    try { await discoverAt(doc.parent, I, to.r, to.c); }
+    catch (err) {
+      console.error(MOD, "Auto discovery", err);
+      ui.notifications.warn("Переход сохранён. Проверь дневник экспедиции, не все находки удалось записать.");
+    }
+  }
   if (!lines.length) return;
   ChatMessage.create({
     speaker: { alias: "Остров" },
@@ -431,7 +499,9 @@ export function showHandout(item) {
 
 /* ---------------- открыть игрокам ---------------- */
 export async function revealItem(item) {
-  const st = getState();
+  const scene = expeditionScene();
+  if (!game.user.isGM || !scene) return;
+  let st = getState(scene);
   const diary = game.journal.get(st.diaryId);
   if (!diary) return ui.notifications.error("Нет «Дневника экспедиции». Запусти импорт острова в панели.");
   const D2 = foundry.applications.api.DialogV2;
@@ -446,31 +516,37 @@ export async function revealItem(item) {
   });
   if (!res) return;
   const I = await island();
+  st = getState(scene);
+  if (st.revealed.some(x => x.key === item.key)) return ui.notifications.info("Находка уже есть в дневнике.");
   const [page] = await diary.createEmbeddedDocuments("JournalEntryPage", [{ name: res.nm, type: "text", title: { show: true, level: 1 },
     text: { format: 1, content: `<p><em>${coord(I, item.at[0], item.at[1])} · День ${st.day}</em></p>${res.tx ? `<p>${esc(res.tx).replace(/\n/g, "<br>")}</p>` : ""}` } }]);
-  const center = hexCenter(item.at[0], item.at[1]);
-  const [note] = await canvas.scene.createEmbeddedDocuments("Note", [{ entryId: diary.id, pageId: page.id, x: Math.round(center.x), y: Math.round(center.y + 18),
+  const center = hexCenter(item.at[0], item.at[1], scene);
+  const [note] = await scene.createEmbeddedDocuments("Note", [{ entryId: diary.id, pageId: page.id, x: Math.round(center.x), y: Math.round(center.y + 18),
     text: res.nm, texture: { src: item.icon, tint: item.tint }, iconSize: 44, fontSize: 22, textAnchor: CONST.TEXT_ANCHOR_POINTS.BOTTOM,
     global: true, flags: { [MOD]: { player: true, key: item.key } } }]);
+  st = getState(scene);
   st.revealed = st.revealed.filter((x) => x.key !== item.key).concat([{ key: item.key, name: res.nm, at: item.at, pageId: page.id, noteId: note.id }]);
   const k = hkey(item.at[0], item.at[1]);
   if (!st.explored.includes(k)) st.explored.push(k);
   logEntry(st, `Найдено: ${res.nm} (${coord(I, item.at[0], item.at[1])}).`, "find");
-  await saveState(st);
+  await saveState(st, scene);
   toast({ title: `Находка: ${res.nm}`, sub: coord(I, item.at[0], item.at[1]), color: item.tint || "#7a4a1c", icon: "✦", tab: "finds", sel: item.key }, true);
-  pulseHex(item.at[0], item.at[1], item.tint || "#ffd27a");
+  if (scene === canvas.scene) pulseHex(item.at[0], item.at[1], item.tint || "#ffd27a");
   showFind(item.key);
 }
 
 export async function hideItem(key) {
-  const st = getState();
+  const scene = expeditionScene();
+  if (!game.user.isGM || !scene) return;
+  const st = getState(scene);
   const x = st.revealed.find((y) => y.key === key);
   if (!x) return;
   const diary = game.journal.get(st.diaryId);
-  try { await canvas.scene.notes.get(x.noteId)?.delete(); } catch (e) {}
+  try { if (x.noteId) await scene.notes.get(x.noteId)?.delete(); } catch (e) {}
   try { await diary?.pages.get(x.pageId)?.delete(); } catch (e) {}
   st.revealed = st.revealed.filter((y) => y.key !== key);
-  await saveState(st);
+  await saveState(st, scene);
+  await removePlace(scene, key);
 }
 
 /* ---------------- панель мастера ---------------- */
@@ -513,7 +589,7 @@ class IslePanel extends ApplicationV2 {
       const groups = {};
       for (const it of I.reveal) (groups[it.group] ??= []).push(it);
       const open = new Set(st.revealed.map((x) => x.key));
-      body = Object.entries(groups).map(([g, items]) => `<h3>${esc(g)}</h3><ul class="isle-rev">${items.map((it) =>
+      body = `<button data-act="places">Места на карте</button><p class="mute">Для одной лишь метки выбери «Места». Кнопка «Открыть» ниже также добавит страницу дневника и откроет гекс.</p>` + Object.entries(groups).map(([g, items]) => `<h3>${esc(g)}</h3><ul class="isle-rev">${items.map((it) =>
         `<li class="${open.has(it.key) ? "open" : ""}">${it.img ? `<img class="isle-th" src="${handoutSrc(it)}" data-look="${it.key}" title="Посмотреть самому">` : ""}<span>${esc(it.name)} <em>${coord(I, it.at[0], it.at[1])}</em></span>${open.has(it.key) ? `<button data-showp="${it.key}" title="Открыть игрокам дневник на этой находке">📖</button>` : ""}${open.has(it.key)
           ? `<button data-hide="${it.key}">Скрыть</button>` : `<button data-reveal="${it.key}">Открыть</button>`}</li>`).join("")}</ul>`).join("");
     } else {
@@ -537,6 +613,7 @@ class IslePanel extends ApplicationV2 {
     content.replaceChildren(result);
     content.querySelectorAll("[data-tab]").forEach((a) => a.onclick = () => { this.tab = a.dataset.tab; this.render(); });
     const act = async (name) => {
+      if (name === "places") return openPlaces();
       if (name === "import") await importIsland();
       if (name === "labyrinth") await buildLabyrinth();
       if (name === "echo") await buildEcho();
@@ -593,16 +670,19 @@ function openPanel() { panel ??= new IslePanel(); panel.render(true); }
 function renderBar() {
   document.getElementById("isle-bar")?.remove();
   if (!canvas?.ready) return;
-  if (!isIsle() && !game.user.isGM) return;
+  if (!expeditionScene() && !game.user.isGM) return;
   const bar = document.createElement("div");
   bar.id = "isle-bar";
   const btns = [];
   if (game.user.isGM) btns.push(`<button data-b="panel" title="Панель острова">🌴 Остров</button>`);
-  if (isIsle()) {
+  if (expeditionScene()) {
     btns.push(`<button data-b="book" title="Журнал экспедиции: задания, находки, хроника">📜 Журнал</button>`);
     btns.push(`<button data-b="diary" title="Дневник экспедиции">📖 Дневник</button>`);
+    btns.push(`<button data-b="places" title="Места на карте острова"><i class="fa-solid fa-map-location-dot"></i> Места</button>`);
+  }
+  if (isIsle()) {
     btns.push(`<button data-b="board" title="Доска экспедиции: места, улики, NPC и нити">🧵 Доска</button>`);
-    btns.push(`<button data-b="pins" title="Показать или спрятать пины на карте">📍 Пины</button>`);
+    btns.push(`<button data-b="pins" title="Показать или спрятать стандартные записки Foundry">📍 Записки</button>`);
     btns.push(`<button data-b="help" title="Как пользоваться">?</button>`);
   }
   bar.innerHTML = `<span class="isle-grip" title="Зажми и тащи. Двойной клик — вернуть на место">⠿</span>` + btns.join("") + `<span class="isle-clock" title="Время мира"></span>`;
@@ -610,12 +690,13 @@ function renderBar() {
   placeBar(bar); dragBar(bar); updateClock();
   bar.querySelector("[data-b=panel]")?.addEventListener("click", openPanel);
   bar.querySelector("[data-b=book]")?.addEventListener("click", () => toggleBook());
-  bar.querySelector("[data-b=diary]")?.addEventListener("click", () => game.journal.get(getState().diaryId)?.sheet.render(true));
+  bar.querySelector("[data-b=diary]")?.addEventListener("click", () => openDiaryPage());
+  bar.querySelector("[data-b=places]")?.addEventListener("click", () => openPlaces());
   bar.querySelector("[data-b=board]")?.addEventListener("click", () => Board.toggle());
   bar.querySelector("[data-b=pins]")?.addEventListener("click", async () => {
     const v = game.settings.get("core", "notesDisplayToggle");
     await game.settings.set("core", "notesDisplayToggle", !v);
-    ui.notifications.info(!v ? "Пины на карте показаны." : "Пины на карте скрыты.");
+    ui.notifications.info(!v ? "Записки Foundry показаны." : "Записки Foundry скрыты.");
   });
   bar.querySelector("[data-b=help]")?.addEventListener("click", () => ui.notifications.info("Двойной клик по гексу — что там. Shift + двойной клик — поставить отметку. «Дневник» — всё, что нашла партия.", { permanent: false }));
 }
@@ -664,10 +745,19 @@ function onDblClick(ev) {
 }
 
 Hooks.once("init", () => {
-  game.modules.get(MOD).api = { board: () => Board.toggle(), importIsland, openPanel, newDay, liveFit, openBook, buildLabyrinth, buildEcho, buildTables, applyTokens };
+  game.modules.get(MOD).api = { board: () => Board.toggle(), importIsland, openPanel, newDay, liveFit, openBook, openPlaces, buildLabyrinth, buildEcho, buildTables, applyTokens };
+  registerPlaces();
+  game.keybindings.register(MOD, "journal", {
+    name: "Журнал экспедиции", editable: [], onDown: () => {
+      if (!expeditionScene()) return false;
+      toggleBook(); return true;
+    }
+  });
   registerCalendar();
   registerBoard();
   registerSfx();
+  game.settings.register(MOD, "autoFinds", { name: "Находки при остановке партии", hint: "Записывать все находки конечного гекса в дневник, кроме квестов. Соседние и пройденные гексы не учитываются.",
+    scope: "world", config: true, type: Boolean, default: true });
   game.settings.register(MOD, "autoRoll", { name: "Автоброски в пути", hint: "Когда партия входит в опасный гекс — бросок «Когда бросать» и нужной таблицы. Бой видит только мастер, остальное — все.",
     scope: "world", config: true, type: Boolean, default: true });
   game.settings.register(MOD, "roam", { name: "Бродячие боссы", hint: "Пожиратель троп и Речной левиафан ходят по острову, пока ходит партия. Их метки видит только мастер. Рядом — знаки игрокам, в одном гексе — бой.",
@@ -703,10 +793,14 @@ Hooks.once("ready", () => {
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeCard(); });
 });
 
-Hooks.on("canvasReady", () => { closeCard(); renderBar(); if (panel?.rendered) panel.render(); startFX(); });
-Hooks.on("canvasTearDown", () => stopFX());
-Hooks.on("updateToken", (doc, changes) => { onTokenMoved(doc, changes); });
+Hooks.on("canvasReady", () => { closeCard(); renderBar(); refreshPlaces(); refreshBook(); if (panel?.rendered) panel.render(); startFX(); });
+Hooks.on("canvasTearDown", () => { clearPlaces(); closeCard(); document.getElementById("isle-bar")?.remove(); stopFX(); });
+Hooks.on("updateToken", queueMovement);
 Hooks.on("updateScene", (scene, changes) => {
+  if (!foundry.utils.hasProperty(changes, `flags.${MOD}`)) return;
+  if (scene.id === expeditionScene()?.id) { refreshPlaces(); refreshBook(); }
   if (scene.id !== canvas.scene?.id) return;
-  if (foundry.utils.hasProperty(changes, `flags.${MOD}`)) { renderBar(); if (panel?.rendered) panel.render(); refreshBook(); refreshPools(); if (Board.el) Board.render(); }
+  if (panel?.rendered) panel.render();
+  if (changes.flags?.[MOD]?.mapPins !== undefined && !changes.flags[MOD].state) return;
+  renderBar(); refreshPools(); if (Board.el) Board.render();
 });
